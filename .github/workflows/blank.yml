@@ -31,12 +31,36 @@ jobs:
 
       - name: Localizar o projeto Android
         run: |
-          SETTINGS=$(find . -name settings.gradle -not -path './.git/*' | head -n 1)
+          buscar() { find . -name settings.gradle -not -path './.git/*' | head -n 1; }
+          SETTINGS=$(buscar)
           if [ -z "$SETTINGS" ]; then
-            echo "::error::settings.gradle não encontrado. Envie a pasta NinjaTV (descompactada) para o repositório."
+            echo "Projeto não está em pastas; procurando um arquivo .zip..."
+            ESCOLHIDO=""
+            while IFS= read -r -d '' Z; do
+              LISTA=$(unzip -Z1 "$Z" 2>/dev/null || true)
+              grep -qE '(^|/)settings\.gradle$' <<< "$LISTA" || continue
+              # entre vários zips, prefere o do visual novo
+              if grep -q '/CatalogActivity\.java$' <<< "$LISTA"; then ESCOLHIDO="$Z"; break; fi
+              [ -n "$ESCOLHIDO" ] || ESCOLHIDO="$Z"
+            done < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0 | sort -z)
+            if [ -n "$ESCOLHIDO" ]; then
+              echo "Descompactando: $ESCOLHIDO"
+              unzip -q -o "$ESCOLHIDO" -d _projeto
+              SETTINGS=$(buscar)
+            fi
+          fi
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Projeto não encontrado. Envie o arquivo NinjaTV-Android.zip para a raiz do repositório."
+            echo "Arquivos que estão no repositório:"
+            find . -type f -not -path './.git/*' | head -n 60
             exit 1
           fi
-          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+          PROJETO=$(dirname "$SETTINGS")
+          if [ -z "$(find "$PROJETO" -name CatalogActivity.java)" ]; then
+            echo "::warning::Este é o projeto antigo (sem o visual novo). Envie o NinjaTV-Android.zip mais recente."
+          fi
+          echo "Projeto: $PROJETO"
+          echo "PROJECT_DIR=$PROJETO" >> "$GITHUB_ENV"
 
       - name: Trocar a URL do painel (opcional)
         if: ${{ github.event.inputs.panel_url != '' }}
