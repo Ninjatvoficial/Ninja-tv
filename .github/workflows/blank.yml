@@ -1,36 +1,98 @@
-# This is a basic workflow to help you get started with Actions
+name: Gerar APK Ninja TV
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
+    branches: [main, master]
   workflow_dispatch:
+    inputs:
+      panel_url:
+        description: "URL do painel (vazio = usa o app-config.json do projeto)"
+        required: false
+        default: ""
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: read
+
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  apk:
     runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+    timeout-minutes: 30
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Localizar o projeto Android
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          SETTINGS=$(find . -name settings.gradle -not -path './.git/*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle não encontrado. Envie a pasta NinjaTV (descompactada) para o repositório."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+
+      - name: Trocar a URL do painel (opcional)
+        if: ${{ github.event.inputs.panel_url != '' }}
+        env:
+          PANEL_URL: ${{ github.event.inputs.panel_url }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = os.path.join(os.environ["PROJECT_DIR"], "app/src/main/assets/app-config.json")
+          with open(path, encoding="utf-8") as f:
+              cfg = json.load(f)
+          url = os.environ["PANEL_URL"].strip().rstrip("/")
+          cfg["panel_url"] = url
+          cfg["panel_urls"] = [url]
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(cfg, f, ensure_ascii=False, indent=2)
+          PY
+
+      - name: Preparar assinatura (só se os Secrets existirem)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "Sem keystore nos Secrets: será gerado apenas o APK de teste (debug)."
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/ninjatv.jks"
+          {
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/ninjatv.jks"
+            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          } > "$PROJECT_DIR/keystore.properties"
+          echo "SIGNED=true" >> "$GITHUB_ENV"
+
+      - name: Compilar APK de teste
+        run: gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Compilar APK e AAB assinados
+        if: ${{ env.SIGNED == 'true' }}
+        run: gradle -p "$PROJECT_DIR" :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Juntar os arquivos
+        run: |
+          mkdir -p saida
+          cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk saida/NinjaTV-debug.apk
+          if [ "${SIGNED:-}" = "true" ]; then
+            cp "$PROJECT_DIR"/app/build/outputs/apk/release/*.apk saida/NinjaTV-release.apk
+            cp "$PROJECT_DIR"/app/build/outputs/bundle/release/*.aab saida/NinjaTV-release.aab
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NinjaTV-APK
+          path: saida/
+          if-no-files-found: error
