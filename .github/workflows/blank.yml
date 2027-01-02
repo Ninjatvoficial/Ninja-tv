@@ -1,14 +1,8 @@
 name: Gerar APK Ninja TV
 
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
-    inputs:
-      panel_url:
-        description: "URL do painel (vazio = usa o app-config.json do projeto)"
-        required: false
-        default: ""
+  push:
 
 permissions:
   contents: read
@@ -18,105 +12,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      # Aceita o projeto na raiz, em uma subpasta ou ainda compactado (NinjaTV-Android*.zip)
+      - name: Localizar o projeto
+        id: projeto
+        shell: bash
+        run: |
+          achar() { find . -name settings.gradle -not -path '*/build/*' -printf '%h\n' | head -n 1; }
+          DIR="$(achar)"
+          if [ -z "$DIR" ]; then
+            ZIP="$(find . -maxdepth 2 -iname '*android*.zip' | sort -V | tail -n 1)"
+            if [ -n "$ZIP" ]; then
+              echo "Extraindo $ZIP"
+              unzip -q -o "$ZIP" -d projeto_zip
+              DIR="$(achar)"
+            fi
+          fi
+          if [ -z "$DIR" ]; then
+            echo "::error::Projeto não encontrado. Envie a pasta NinjaTV ou o arquivo NinjaTV-Android-v1.1.zip."
+            exit 1
+          fi
+          echo "Projeto em: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Instalar Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.7"
 
-      - name: Localizar o projeto Android
-        run: |
-          buscar() { find . -name settings.gradle -not -path './.git/*' | head -n 1; }
-          SETTINGS=$(buscar)
-          if [ -z "$SETTINGS" ]; then
-            echo "Projeto não está em pastas; procurando um arquivo .zip..."
-            ESCOLHIDO=""
-            while IFS= read -r -d '' Z; do
-              LISTA=$(unzip -Z1 "$Z" 2>/dev/null || true)
-              grep -qE '(^|/)settings\.gradle$' <<< "$LISTA" || continue
-              # entre vários zips, prefere o do visual novo
-              if grep -q '/CatalogActivity\.java$' <<< "$LISTA"; then ESCOLHIDO="$Z"; break; fi
-              [ -n "$ESCOLHIDO" ] || ESCOLHIDO="$Z"
-            done < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0 | sort -z)
-            if [ -n "$ESCOLHIDO" ]; then
-              echo "Descompactando: $ESCOLHIDO"
-              unzip -q -o "$ESCOLHIDO" -d _projeto
-              SETTINGS=$(buscar)
-            fi
-          fi
-          if [ -z "$SETTINGS" ]; then
-            echo "::error::Projeto não encontrado. Envie o arquivo NinjaTV-Android.zip para a raiz do repositório."
-            echo "Arquivos que estão no repositório:"
-            find . -type f -not -path './.git/*' | head -n 60
-            exit 1
-          fi
-          PROJETO=$(dirname "$SETTINGS")
-          if [ -z "$(find "$PROJETO" -name CatalogActivity.java)" ]; then
-            echo "::warning::Este é o projeto antigo (sem o visual novo). Envie o NinjaTV-Android.zip mais recente."
-          fi
-          echo "Projeto: $PROJETO"
-          echo "PROJECT_DIR=$PROJETO" >> "$GITHUB_ENV"
+      - name: Compilar o APK
+        working-directory: ${{ steps.projeto.outputs.dir }}
+        run: gradle assembleDebug --stacktrace
 
-      - name: Trocar a URL do painel (opcional)
-        if: ${{ github.event.inputs.panel_url != '' }}
-        env:
-          PANEL_URL: ${{ github.event.inputs.panel_url }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          path = os.path.join(os.environ["PROJECT_DIR"], "app/src/main/assets/app-config.json")
-          with open(path, encoding="utf-8") as f:
-              cfg = json.load(f)
-          url = os.environ["PANEL_URL"].strip().rstrip("/")
-          cfg["panel_url"] = url
-          cfg["panel_urls"] = [url]
-          with open(path, "w", encoding="utf-8") as f:
-              json.dump(cfg, f, ensure_ascii=False, indent=2)
-          PY
-
-      - name: Preparar assinatura (só se os Secrets existirem)
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "Sem keystore nos Secrets: será gerado apenas o APK de teste (debug)."
-            exit 0
-          fi
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/ninjatv.jks"
-          {
-            printf 'storeFile=%s\n' "$RUNNER_TEMP/ninjatv.jks"
-            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
-            printf 'keyAlias=%s\n' "$KEY_ALIAS"
-            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
-          } > "$PROJECT_DIR/keystore.properties"
-          echo "SIGNED=true" >> "$GITHUB_ENV"
-
-      - name: Compilar APK de teste
-        run: gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon --stacktrace
-
-      - name: Compilar APK e AAB assinados
-        if: ${{ env.SIGNED == 'true' }}
-        run: gradle -p "$PROJECT_DIR" :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
-
-      - name: Juntar os arquivos
-        run: |
-          mkdir -p saida
-          cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk saida/NinjaTV-debug.apk
-          if [ "${SIGNED:-}" = "true" ]; then
-            cp "$PROJECT_DIR"/app/build/outputs/apk/release/*.apk saida/NinjaTV-release.apk
-            cp "$PROJECT_DIR"/app/build/outputs/bundle/release/*.aab saida/NinjaTV-release.aab
-          fi
-
-      - uses: actions/upload-artifact@v4
+      - name: Publicar o APK
+        uses: actions/upload-artifact@v4
         with:
-          name: NinjaTV-APK
-          path: saida/
+          name: NinjaTV-apk
+          path: ${{ steps.projeto.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
