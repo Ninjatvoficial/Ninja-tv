@@ -1,11 +1,9 @@
-name: Ninja TV Android Build
+name: Build APK Ninja TV
 
 on:
   push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -13,67 +11,77 @@ permissions:
 
 jobs:
   build:
-    name: Build Ninja TV APK
     runs-on: ubuntu-latest
-
+    env:
+      APK_NAME: NinjaTV-v4.2.0.apk
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
     steps:
-      - name: Checkout do projeto
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configurar Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.7'
 
-      - name: Preparar Gradle Wrapper
-        shell: bash
+      # Usa o ZIP enviado na raiz do repositório (o de maior versão); sem ZIP, usa os arquivos soltos.
+      - name: Localizar o projeto
         run: |
-          if [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.9
+          ROOT="."
+          ZIP=$(ls NinjaTV-Android*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            ROOT="$RUNNER_TEMP/projeto"
+            mkdir -p "$ROOT"
+            unzip -q "$ZIP" -d "$ROOT"
+            echo "Projeto extraído de $ZIP" >> "$GITHUB_STEP_SUMMARY"
           fi
-          chmod +x gradlew
+          SETTINGS=$(find "$ROOT" -maxdepth 3 -name settings.gradle.kts | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Envie o NinjaTV-Android-v4.2.0.zip para a raiz do repositório."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(cd "$(dirname "$SETTINGS")" && pwd)" >> "$GITHUB_ENV"
 
-      - name: Compilar APK Debug
-        run: ./gradlew --no-daemon assembleDebug
+      - name: Compilar APK debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Compilar APK Release
-        run: ./gradlew --no-daemon assembleRelease
-
-      - name: Organizar APKs
-        shell: bash
+      - name: Compilar APK release assinado (somente com os 4 secrets)
+        if: env.KEYSTORE_BASE64 != '' && env.KEYSTORE_PASSWORD != '' && env.KEY_ALIAS != '' && env.KEY_PASSWORD != ''
+        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          mkdir -p output
-          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
-          RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          KEYSTORE_FILE="$RUNNER_TEMP/release.jks" gradle assembleRelease --no-daemon --stacktrace
 
-          test -f "$DEBUG_APK"
-          cp "$DEBUG_APK" output/NinjaTV-v4.2.0.apk
-
-          if [ -f "$RELEASE_APK" ]; then
-            cp "$RELEASE_APK" output/NinjaTV-v4.2.0-release-unsigned.apk
+      - name: Renomear APK
+        run: |
+          mkdir -p dist
+          RELEASE="$PROJECT_DIR/app/build/outputs/apk/release/app-release.apk"
+          if [ -f "$RELEASE" ]; then
+            cp "$RELEASE" "dist/$APK_NAME"
+            echo "APK de release assinado." >> "$GITHUB_STEP_SUMMARY"
           else
-            find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit | while read -r apk; do
-              cp "$apk" output/NinjaTV-v4.2.0-release.apk
-            done
+            cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" "dist/$APK_NAME"
+            echo "APK de debug (sem secrets de assinatura, ou a assinatura falhou)." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload dos APKs
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: Ninja-TV-APK-v4.2.0
-          path: output/*.apk
+          name: NinjaTV-v4.2.0
+          path: dist/NinjaTV-v4.2.0.apk
           if-no-files-found: error
-          retention-days: 30
 
       - name: Publicar GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: output/*.apk
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/$APK_NAME" --repo "$GITHUB_REPOSITORY" --title "Ninja TV $GITHUB_REF_NAME" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" "dist/$APK_NAME" --repo "$GITHUB_REPOSITORY" --clobber
