@@ -1,60 +1,79 @@
-name: Gerar APK Ninja TV
+name: Ninja TV Android Build
 
 on:
-  workflow_dispatch:
   push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  apk:
+  build:
+    name: Build Ninja TV APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+
     steps:
-      - name: Baixar o repositório
+      - name: Checkout do projeto
         uses: actions/checkout@v4
 
-      # Aceita o projeto na raiz, em uma subpasta ou ainda compactado (NinjaTV-Android*.zip)
-      - name: Localizar o projeto
-        id: projeto
-        shell: bash
-        run: |
-          achar() { find . -name settings.gradle -not -path '*/build/*' -printf '%h\n' | head -n 1; }
-          DIR="$(achar)"
-          if [ -z "$DIR" ]; then
-            ZIP="$(find . -maxdepth 2 -iname '*android*.zip' | sort -V | tail -n 1)"
-            if [ -n "$ZIP" ]; then
-              echo "Extraindo $ZIP"
-              unzip -q -o "$ZIP" -d projeto_zip
-              DIR="$(achar)"
-            fi
-          fi
-          if [ -z "$DIR" ]; then
-            echo "::error::Projeto não encontrado. Envie a pasta NinjaTV ou o arquivo NinjaTV-Android-v1.1.zip."
-            exit 1
-          fi
-          echo "Projeto em: $DIR"
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Instalar Java 17
+      - name: Configurar Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - name: Instalar Gradle
+      - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.7"
+          gradle-version: '8.9'
 
-      - name: Compilar o APK
-        working-directory: ${{ steps.projeto.outputs.dir }}
-        run: gradle assembleDebug --stacktrace
+      - name: Preparar Gradle Wrapper
+        shell: bash
+        run: |
+          if [ ! -f gradlew ]; then
+            gradle wrapper --gradle-version 8.9
+          fi
+          chmod +x gradlew
 
-      - name: Publicar o APK
+      - name: Compilar APK Debug
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: Compilar APK Release
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Organizar APKs
+        shell: bash
+        run: |
+          mkdir -p output
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+
+          test -f "$DEBUG_APK"
+          cp "$DEBUG_APK" output/NinjaTV-v4.2.0.apk
+
+          if [ -f "$RELEASE_APK" ]; then
+            cp "$RELEASE_APK" output/NinjaTV-v4.2.0-release-unsigned.apk
+          else
+            find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit | while read -r apk; do
+              cp "$apk" output/NinjaTV-v4.2.0-release.apk
+            done
+          fi
+
+      - name: Upload dos APKs
         uses: actions/upload-artifact@v4
         with:
-          name: NinjaTV-apk
-          path: ${{ steps.projeto.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          name: Ninja-TV-APK-v4.2.0
+          path: output/*.apk
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Publicar GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: output/*.apk
+          generate_release_notes: true
